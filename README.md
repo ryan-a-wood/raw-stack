@@ -19,6 +19,8 @@ This repo is two things:
 - The package `raw-stack` at the root: the shared config, the `raw-stack` CLI and the hook scripts. Projects install it as a git dependency pinned to a tag, so updating every project is a tag bump.
 - `template/`: the starter project.
 
+See [FEATURES.md](FEATURES.md) for the capability inventory and test coverage map.
+
 ## Start a project
 
 ```bash
