@@ -36,7 +36,11 @@ function withProject(files, fn, depcruiseConfig) {
 
     /** @type {Record<string, string>} */
     const baseFiles = {
-      "package.json": JSON.stringify({ name: "fixture", private: true, type: "module" }, null, 2),
+      "package.json": JSON.stringify(
+        { name: "fixture", private: true, type: "module", scripts: { verify: "raw-stack verify --full" } },
+        null,
+        2,
+      ),
       "tsconfig.json": JSON.stringify({ extends: "raw-stack/tsconfig.json" }, null, 2),
       "vite.config.ts": 'import { defineConfig } from "vite-plus";\nimport { rawStack } from "raw-stack/vite";\nexport default defineConfig({ ...rawStack() });\n',
       [VERIFY_WORKFLOW]: TEMPLATE_WORKFLOW,

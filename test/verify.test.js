@@ -31,7 +31,10 @@ function createFakeProject({ playwright = false, vpDelayMs = 0, vpFailSubcommand
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
   symlinkSync(REPO_ROOT, join(root, "node_modules", "raw-stack"), "dir");
 
-  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "fake-app", type: "module" }, null, 2));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ name: "fake-app", type: "module", scripts: { verify: "raw-stack verify --full" } }, null, 2),
+  );
   writeFileSync(join(root, "src", "main.ts"), "export const answer = 42;\n");
   writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ extends: "raw-stack/tsconfig.json" }, null, 2));
   writeFileSync(
@@ -338,19 +341,20 @@ describe("raw-stack verify CLI flags", () => {
   }
 });
 
-describe("strict module health enforcement in raw-stack verify", () => {
-  /**
-   * Write a set of relative files into a fake project root.
-   * @param {string} root
-   * @param {Record<string, string>} files
-   */
-  function writeFiles(root, files) {
-    for (const [rel, content] of Object.entries(files)) {
-      const full = join(root, rel);
-      mkdirSync(join(full, ".."), { recursive: true });
-      writeFileSync(full, content);
-    }
+/**
+ * Write a set of relative files into a fake project root.
+ * @param {string} root
+ * @param {Record<string, string>} files
+ */
+function writeFiles(root, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(root, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, content);
   }
+}
+
+describe("strict module health enforcement in raw-stack verify", () => {
 
   test("fails both verifyChanged and verifyChecks on unused value export, >20 prod files, >25 exports, and >50% sibling fan-out (>=6 siblings)", async () => {
     // 1. Unused value export (including test-only value export)
@@ -496,6 +500,121 @@ describe("strict module health enforcement in raw-stack verify", () => {
       assert.equal(checks.every((s) => s.ok), true, checks.map((s) => `${s.label}: ${s.output}`).join("\n"));
     } finally {
       good.cleanup();
+    }
+  });
+});
+
+describe("guard enforcement via CLI: workflow tampering, test skips, and oxfmt-ignore", () => {
+  test("fails raw-stack guard and raw-stack verify when package.json verify script is tampered", () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        "package.json": JSON.stringify({ name: "fake-app", type: "module", scripts: { verify: "true" } }, null, 2),
+      });
+      const guardRes = runCli(project.root, ["guard"]);
+      assert.equal(guardRes.status, 1);
+      assert.match(guardRes.stderr, /package\.json script "verify" must be "raw-stack verify --full"/);
+
+      const verifyRes = runCli(project.root, ["verify"]);
+      assert.equal(verifyRes.status, 1);
+      assert.match(verifyRes.stdout, /FAIL {2}guard/);
+      assert.match(verifyRes.stdout, /package\.json script "verify" must be "raw-stack verify --full"/);
+
+      const checksRes = runCli(project.root, ["verify", "--checks"]);
+      assert.equal(checksRes.status, 1);
+      assert.match(checksRes.stdout, /FAIL {2}guard/);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  test("fails raw-stack guard when verify.yml disables both browser flags or uses if: false", () => {
+    const dualOff = createFakeProject();
+    try {
+      const badWorkflow = TEMPLATE_WORKFLOW.replace(
+        '# env:\n#   RAW_STACK_PR_BROWSER_TESTS: "off"\n#   RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+        'env:\n  RAW_STACK_PR_BROWSER_TESTS: "off"\n  RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+      );
+      writeFiles(dualOff.root, { ".github/workflows/verify.yml": badWorkflow });
+      const res = runCli(dualOff.root, ["guard"]);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /RAW_STACK_PR_BROWSER_TESTS and RAW_STACK_MAIN_BROWSER_TESTS/);
+    } finally {
+      dualOff.cleanup();
+    }
+
+    const ifFalse = createFakeProject();
+    try {
+      const badWorkflow = TEMPLATE_WORKFLOW.replace("  verify:\n", "  verify:\n    if: false\n");
+      writeFiles(ifFalse.root, { ".github/workflows/verify.yml": badWorkflow });
+      const res = runCli(ifFalse.root, ["guard"]);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /"if: false" disables a CI job or step/);
+    } finally {
+      ifFalse.cleanup();
+    }
+  });
+
+  test("fails raw-stack guard on banned test-skip patterns across test runners and on oxfmt-ignore", () => {
+    const skipPatterns = [
+      ["dot-skip", 'test.skip("a", () => {});'],
+      ["it-skip", 'it.skip("a", () => {});'],
+      ["describe-skip", 'describe.skip("a", () => {});'],
+      ["test-fixme", 'test.fixme("a", () => {});'],
+      ["it-todo", 'it.todo("a");'],
+      ["describe-skipIf", 'describe.skipIf(true)("a", () => {});'],
+      ["test-runIf", 'test.runIf(false)("a", () => {});'],
+      ["xit", 'xit("a", () => {});'],
+      ["xtest", 'xtest("a", () => {});'],
+      ["xdescribe", 'xdescribe("a", () => {});'],
+    ];
+
+    for (const runner of ["vite-plus/test", "vitest", "@playwright/test"]) {
+      for (const [label, snippet] of skipPatterns) {
+        const project = createFakeProject();
+        try {
+          const rel = runner === "@playwright/test" ? "e2e/bad.spec.ts" : "src/bad.test.ts";
+          writeFiles(project.root, {
+            [rel]: `import { describe, it, test } from "${runner}";\n${snippet}\n`,
+          });
+          const res = runCli(project.root, ["guard"]);
+          assert.equal(res.status, 1, `expected guard failure for ${runner} ${label}`);
+          assert.match(res.stderr, /test skip/, `expected test skip message for ${runner} ${label}: ${res.stderr}`);
+        } finally {
+          project.cleanup();
+        }
+      }
+    }
+
+    const oxfmt = createFakeProject();
+    try {
+      writeFiles(oxfmt.root, {
+        "src/formatted.ts": "// oxfmt-ignore\nexport const x = [1,2,3];\n",
+      });
+      const res = runCli(oxfmt.root, ["guard"]);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /suppression comment \(oxfmt-ignore\)/);
+    } finally {
+      oxfmt.cleanup();
+    }
+  });
+
+  test("does not falsely fail non-test files with .skip()/.todo() or valid test files", () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        "src/helper.ts": [
+          "export const query = { skip: (n: number) => n };",
+          "export const list = { todo: () => [] as string[] };",
+          "export const run = () => [query.skip(1), list.todo()];",
+        ].join("\n"),
+        "src/app.test.ts": 'import { expect, test } from "vite-plus/test";\ntest("works", () => expect(1).toBe(1));\n',
+        "e2e/app.spec.ts": 'import { expect, test } from "@playwright/test";\ntest("loads", async ({ page }) => { await expect(page).toHaveTitle(/App/); });\n',
+      });
+      const res = runCli(project.root, ["guard"]);
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+    } finally {
+      project.cleanup();
     }
   });
 });

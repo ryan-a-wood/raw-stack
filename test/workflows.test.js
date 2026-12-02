@@ -13,9 +13,9 @@ const TEMPLATE = readFileSync(new URL(`../template/${VERIFY_WORKFLOW}`, import.m
 
 /**
  * @param {string | undefined} workflow
- * @param {{ playwright?: boolean, scripts?: Record<string, string> }} [options]
+ * @param {{ playwright?: boolean, scripts?: Record<string, string> | null }} [options]
  */
-function problemsFor(workflow, { playwright = false, scripts } = {}) {
+function problemsFor(workflow, { playwright = false, scripts = { verify: "raw-stack verify --full" } } = {}) {
   const root = mkdtempSync(join(tmpdir(), "raw-stack-workflow-"));
   try {
     if (workflow !== undefined) {
@@ -25,7 +25,7 @@ function problemsFor(workflow, { playwright = false, scripts } = {}) {
     if (playwright) {
       writeFileSync(join(root, "playwright.config.ts"), "export default {};\n");
     }
-    if (scripts !== undefined) {
+    if (scripts !== null) {
       writeFileSync(join(root, "package.json"), JSON.stringify({ name: "app", scripts }, null, 2));
     }
     return verifyWorkflowProblems(root);
@@ -109,9 +109,34 @@ describe("verify workflow guard", () => {
     assert.deepEqual(problemsFor(edit("      - run: pnpm verify\n", "      - run: pnpm build\n      - run: pnpm verify\n")), []);
   });
 
-  test("accepts monolithic pnpm exec raw-stack verify --full", () => {
+  test("accepts monolithic pnpm run verify with valid verify script", () => {
     assert.deepEqual(
-      problemsFor(edit("      - run: pnpm verify\n", "      - run: pnpm exec raw-stack verify --full\n"), { playwright: true }),
+      problemsFor(edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"), {
+        playwright: true,
+        scripts: { verify: "raw-stack verify --full" },
+      }),
+      [],
+    );
+  });
+
+  test("accepts monolithic pnpm exec raw-stack verify --full without verify script", () => {
+    const directWorkflow = edit("      - run: pnpm verify\n", "      - run: pnpm exec raw-stack verify --full\n");
+    assert.deepEqual(problemsFor(directWorkflow, { playwright: true, scripts: {} }), []);
+    assert.deepEqual(problemsFor(directWorkflow, { playwright: true, scripts: null }), []);
+  });
+
+  test("accepts turning off only PR or only MAIN browser tests", () => {
+    assert.deepEqual(
+      problemsFor(edit('# env:\n#   RAW_STACK_PR_BROWSER_TESTS: "off"\n', 'env:\n  RAW_STACK_PR_BROWSER_TESTS: "off"\n')),
+      [],
+    );
+    assert.deepEqual(
+      problemsFor(
+        edit(
+          '# env:\n#   RAW_STACK_PR_BROWSER_TESTS: "off"\n#   RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+          'env:\n  RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+        ),
+      ),
       [],
     );
   });
@@ -197,9 +222,100 @@ describe("verify workflow guard", () => {
       { playwright: true },
       /retry flag/i,
     ],
+    "missing package.json for verify": [
+      TEMPLATE,
+      { scripts: null },
+      /package\.json script "verify"/,
+    ],
+    "missing verify script for pnpm verify": [
+      TEMPLATE,
+      { scripts: {} },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (true) for pnpm verify": [
+      TEMPLATE,
+      { scripts: { verify: "true" } },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (raw-stack verify) for pnpm verify": [
+      TEMPLATE,
+      { scripts: { verify: "raw-stack verify" } },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (|| true) for pnpm verify": [
+      TEMPLATE,
+      { scripts: { verify: "raw-stack verify --full || true" } },
+      /package\.json script "verify"/,
+    ],
+    "missing package.json for pnpm run verify": [
+      edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"),
+      { scripts: null },
+      /package\.json script "verify"/,
+    ],
+    "missing verify script for pnpm run verify": [
+      edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"),
+      { scripts: {} },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (true) for pnpm run verify": [
+      edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"),
+      { scripts: { verify: "true" } },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (raw-stack verify) for pnpm run verify": [
+      edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"),
+      { scripts: { verify: "raw-stack verify" } },
+      /package\.json script "verify"/,
+    ],
+    "tampered verify script (|| true) for pnpm run verify": [
+      edit("      - run: pnpm verify\n", "      - run: pnpm run verify\n"),
+      { scripts: { verify: "raw-stack verify --full || true" } },
+      /package\.json script "verify"/,
+    ],
+    "both PR and MAIN browser tests off (quoted)": [
+      edit(
+        '# env:\n#   RAW_STACK_PR_BROWSER_TESTS: "off"\n#   RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+        'env:\n  RAW_STACK_PR_BROWSER_TESTS: "off"\n  RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+      ),
+      {},
+      /RAW_STACK_PR_BROWSER_TESTS and RAW_STACK_MAIN_BROWSER_TESTS/,
+    ],
+    "both PR and MAIN browser tests off (unquoted)": [
+      edit(
+        '# env:\n#   RAW_STACK_PR_BROWSER_TESTS: "off"\n#   RAW_STACK_MAIN_BROWSER_TESTS: "off"\n',
+        "env:\n  RAW_STACK_PR_BROWSER_TESTS: off\n  RAW_STACK_MAIN_BROWSER_TESTS: off\n",
+      ),
+      {},
+      /RAW_STACK_PR_BROWSER_TESTS and RAW_STACK_MAIN_BROWSER_TESTS/,
+    ],
+    "job if: false": [
+      edit("  verify:\n", "  verify:\n    if: false\n"),
+      {},
+      /"if: false" disables a CI job or step/,
+    ],
+    'job if: "false"': [
+      edit("  verify:\n", '  verify:\n    if: "false"\n'),
+      {},
+      /"if: false" disables a CI job or step/,
+    ],
+    "job if: 'false'": [
+      edit("  verify:\n", "  verify:\n    if: 'false'\n"),
+      {},
+      /"if: false" disables a CI job or step/,
+    ],
+    "job if: ${{ false }}": [
+      edit("  verify:\n", "  verify:\n    if: ${{ false }}\n"),
+      {},
+      /"if: false" disables a CI job or step/,
+    ],
+    "step - if: false": [
+      edit("      - run: pnpm verify\n", "      - if: false\n        run: pnpm verify\n"),
+      {},
+      /"if: false" disables a CI job or step/,
+    ],
     "missing package.json for verify:checks": [
       SPLIT_SCRIPT_WITH_BROWSER,
-      { playwright: true },
+      { playwright: true, scripts: null },
       /package\.json script "verify:checks"/,
     ],
     "tampered verify:checks script (|| true)": [
@@ -263,7 +379,7 @@ describe("verify workflow guard", () => {
     test(`rejects ${name}`, () => {
       const problems = problemsFor(
         /** @type {string | undefined} */ (workflow),
-        /** @type {{ playwright?: boolean, scripts?: Record<string, string> }} */ (opts),
+        /** @type {{ playwright?: boolean, scripts?: Record<string, string> | null }} */ (opts),
       );
       assert.ok(problems.some((p) => /** @type {RegExp} */ (expected).test(p)), problems.join("\n") || "no problems");
     });
