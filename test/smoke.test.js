@@ -69,7 +69,10 @@ function createFakeSmokeProject({
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
   symlinkSync(REPO_ROOT, join(root, "node_modules", "raw-stack"), "dir");
 
-  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "fake-smoke-app", type: "module" }, null, 2));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ name: "fake-smoke-app", type: "module", scripts: { verify: "raw-stack verify --full" } }, null, 2),
+  );
   writeFileSync(join(root, "src", "main.ts"), "export const ok = true;\n");
   writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ extends: "raw-stack/tsconfig.json" }, null, 2));
   writeFileSync(
