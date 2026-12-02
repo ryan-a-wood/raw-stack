@@ -3,8 +3,8 @@
 // not-to-test, not-to-testing) and opt-in presets from raw-stack/dependency-cruiser-rules
 // (clientBoundary, deepSubmodules), plus guard compatibility.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +12,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { guard } from "../lib/guard.js";
 import { depcruiseScript } from "../lib/project.js";
+import { verifyChecks } from "../lib/verify.js";
 import { VERIFY_WORKFLOW } from "../lib/workflows.js";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -62,12 +63,13 @@ function withProject(files, fn, depcruiseConfig) {
 }
 
 /**
- * Run dependency-cruiser on `src/` in `root` and return parsed JSON summary.
+ * Run dependency-cruiser on `targets` in `root` and return parsed JSON summary.
  * @param {string} root
+ * @param {string[]} [targets]
  * @returns {{ totalCruised: number, violations: Array<{ from: string, to: string, rule: { name: string } }> }}
  */
-function runDepcruise(root) {
-  const res = spawnSync(process.execPath, [DEPCRUISE, "src", "--output-type", "json"], {
+function runDepcruise(root, targets = ["src"]) {
+  const res = spawnSync(process.execPath, [DEPCRUISE, ...targets, "--output-type", "json"], {
     cwd: root,
     encoding: "utf8",
   });
@@ -75,6 +77,17 @@ function runDepcruise(root) {
   const parsed = JSON.parse(res.stdout);
   assert.ok(parsed.summary.totalCruised > 0, "dependency-cruiser must cruise > 0 files");
   return parsed.summary;
+}
+
+/** @param {string} root */
+function installNoopVpAndGit(root) {
+  const binDir = join(root, "node_modules", ".bin");
+  mkdirSync(binDir, { recursive: true });
+  const vpPath = join(binDir, "vp");
+  writeFileSync(vpPath, "#!/usr/bin/env node\nprocess.exit(0);\n");
+  chmodSync(vpPath, 0o755);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+  execFileSync("git", ["add", "-A"], { cwd: root });
 }
 
 describe("shared dependency-cruiser rules: no-orphans reachability", () => {
@@ -630,7 +643,8 @@ describe("shared dependency-cruiser rules: automatic 1-level submodules, max dep
     const baseConfig = require("../config/dependency-cruiser.cjs");
     const { clientBoundary } = require("../config/dependency-cruiser-rules.cjs");
     const ruleNames = (baseConfig.forbidden ?? []).map((r) => r.name ?? "").filter(Boolean);
-    assert.ok(ruleNames.length >= 15);
+    assert.ok(ruleNames.length >= 16);
+    assert.ok(ruleNames.includes("e2e-no-src"), "expected e2e-no-src in dependency-cruiser.cjs");
 
     for (const name of ruleNames) {
       assert.throws(
@@ -653,6 +667,87 @@ describe("shared dependency-cruiser rules: automatic 1-level submodules, max dep
         },
         badConfig,
       );
+    }
+  });
+});
+
+describe("shared dependency-cruiser rules: e2e-no-src and e2e/ cruising", () => {
+  test("e2e-no-src catches e2e/ files importing src/ while allowing local e2e/ helpers", () => {
+    withProject(
+      {
+        "src/main.ts": 'import { greet } from "./modules/greeting/index.ts";\nconsole.log(greet("world"));\n',
+        "src/modules/greeting/index.ts": 'export const greet = (name: string) => `Hello, ${name}!`;\n',
+        "e2e/helpers.ts": 'export const cliArg = () => "world";\n',
+        "e2e/valid.test.ts": 'import { cliArg } from "./helpers.ts";\nconsole.log(cliArg());\n',
+        "e2e/bad.test.ts": 'import { greet } from "../src/modules/greeting/index.ts";\nconsole.log(greet("bad"));\n',
+        "e2e/bad.spec.ts": 'import { greet } from "../src/modules/greeting/index.ts";\nconsole.log(greet("spec"));\n',
+        "e2e/bad-helper.ts": 'import { greet } from "../src/modules/greeting/index.ts";\nexport const run = () => greet("helper");\n',
+      },
+      (root) => {
+        const summary = runDepcruise(root, ["src", "e2e"]);
+        const hits = summary.violations.filter((v) => v.rule.name === "e2e-no-src");
+        assert.deepEqual(
+          hits.map((v) => v.from).sort(),
+          ["e2e/bad-helper.ts", "e2e/bad.spec.ts", "e2e/bad.test.ts"],
+          `expected e2e-no-src violations on bad e2e files, got: ${JSON.stringify(summary.violations)}`,
+        );
+        assert.equal(
+          summary.violations.some((v) => v.from === "e2e/valid.test.ts" || v.from === "e2e/helpers.ts"),
+          false,
+        );
+      },
+    );
+  });
+
+  test("verifyChecks cruises e2e/ when present (catching e2e-no-src) and succeeds when e2e/ is absent", async () => {
+    const root = mkdtempSync(join(tmpdir(), "raw-stack-depcruise-e2e-"));
+    try {
+      mkdirSync(join(root, "node_modules"), { recursive: true });
+      symlinkSync(REPO_ROOT, join(root, "node_modules", "raw-stack"), "dir");
+      const baseFiles = {
+        "package.json": JSON.stringify(
+          { name: "fixture", private: true, type: "module", scripts: { verify: "raw-stack verify --full" } },
+          null,
+          2,
+        ),
+        "tsconfig.json": JSON.stringify({ extends: "raw-stack/tsconfig.json" }, null, 2),
+        "vite.config.ts": 'import { defineConfig } from "vite-plus";\nimport { rawStack } from "raw-stack/vite";\nexport default defineConfig({ ...rawStack() });\n',
+        [VERIFY_WORKFLOW]: TEMPLATE_WORKFLOW,
+        ".dependency-cruiser.cjs": 'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser") };\n',
+        "src/main.ts": 'import { greet } from "./modules/greeting/index.ts";\nconsole.log(greet("world"));\n',
+        "src/modules/greeting/index.ts": 'export const greet = (name: string) => `Hello, ${name}!`;\n',
+      };
+      for (const [rel, content] of Object.entries(baseFiles)) {
+        const full = join(root, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+      installNoopVpAndGit(root);
+
+      assert.equal(existsSync(join(root, "e2e")), false);
+      const withoutE2e = await verifyChecks(root);
+      assert.equal(withoutE2e.find((s) => s.label === "dependency-cruiser")?.ok, true);
+
+      mkdirSync(join(root, "e2e"), { recursive: true });
+      writeFileSync(join(root, "e2e", "helpers.ts"), 'export const makeInput = () => "world";\n');
+      writeFileSync(join(root, "e2e", "ok.test.ts"), 'import { makeInput } from "./helpers.ts";\nconsole.log(makeInput());\n');
+      const withCleanE2e = await verifyChecks(root);
+      assert.equal(
+        withCleanE2e.find((s) => s.label === "dependency-cruiser")?.ok,
+        true,
+        withCleanE2e.find((s) => s.label === "dependency-cruiser")?.output,
+      );
+
+      writeFileSync(
+        join(root, "e2e", "leak.test.ts"),
+        'import { greet } from "../src/modules/greeting/index.ts";\nconsole.log(greet("leak"));\n',
+      );
+      const withBadE2e = await verifyChecks(root);
+      const dc = withBadE2e.find((s) => s.label === "dependency-cruiser");
+      assert.equal(dc?.ok, false);
+      assert.match(dc?.output ?? "", /e2e-no-src: e2e\/leak\.test\.ts -> src\/modules\/greeting\/index\.ts/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

@@ -43,4 +43,25 @@ describe("template audit skill", () => {
     assert.ok((fields["description"] ?? "").length > 0, "expected non-empty description in frontmatter");
     assert.ok(body.length > 0, "expected non-empty skill body");
   });
+
+  test("documents accurate raw-stack health telemetry, fan-out threshold, submodule evaluation, and built-in boundaries", () => {
+    const content = readFileSync(AUDIT_SKILL, "utf8");
+    const { body } = parseFrontmatter(content);
+
+    // Fan-out warning threshold: totalSiblings >= 6 (7+ top-level modules)
+    assert.match(body, /totalSiblings >= 6/);
+    assert.match(body, /7\+ top-level modules/);
+    assert.match(body, /> 50%/);
+
+    // Independent 1-level submodule evaluation vs top-level siblingFanOut
+    assert.match(body, /1-level submodules.*independently/i);
+    assert.match(body, /clientExports/);
+    assert.match(body, /usedBySignature/);
+    assert.match(body, /stray-prod-file/);
+
+    // Built-in raw-stack/dependency-cruiser boundaries
+    assert.match(body, /client-no-node/);
+    assert.match(body, /client-no-server/);
+    assert.match(body, /raw-stack\/dependency-cruiser/);
+  });
 });

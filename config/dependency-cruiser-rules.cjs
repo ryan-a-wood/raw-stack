@@ -30,6 +30,7 @@ const SHARED_RULE_NAMES = new Set([
   "module-max-depth-orphan",
   "client-no-node",
   "client-no-server",
+  "e2e-no-src",
   "no-circular",
   "no-orphans",
   "not-to-unresolvable",

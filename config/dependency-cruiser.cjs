@@ -106,6 +106,14 @@ module.exports = {
       },
     },
     {
+      name: "e2e-no-src",
+      comment:
+        "End-to-end tests (e2e/) run the app like a user and cannot import from src/.",
+      severity: "error",
+      from: { path: "^e2e/" },
+      to: { path: "^src/" },
+    },
+    {
       name: "no-circular",
       comment: "Circular imports hide the real dependency direction.",
       severity: "error",

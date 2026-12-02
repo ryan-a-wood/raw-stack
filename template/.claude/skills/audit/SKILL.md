@@ -13,12 +13,12 @@ Periodic, whole-repo architecture review. Checks whether the codebase is staying
 
 Gather hard numbers before reading files or forming opinions:
 
-1. **Module health.** Run `pnpm exec raw-stack health --json`. Capture `thresholds`, `warnings[]` (`prod-files`, `index-exports`, `sibling-fan-out`, `unused-exports`), and every entry in `modules[]`:
+1. **Module health.** Run `pnpm exec raw-stack health --json`. Capture `thresholds`, `warnings[]` (`prod-files`, `index-exports`, `sibling-fan-out`, `unused-exports`, `stray-prod-file`), and every entry in `modules[]`:
    - `prodFiles` and `prodLoc` (default warning: `> 20` prod files)
-   - `exports`: `total`, `usedByProd`, `testOnly`, `unused` (default warning: `> 25` total exports, or any `unused`)
-   - `siblingFanOut`: `count`, `totalSiblings`, `ratio`, `percent`, `modules` (default warning: `> 50%` when `totalSiblings >= 2`)
+   - `exports`: `total`, `usedByProd`, `usedBySignature`, `testOnly`, `unused` (plus `clientExports` / `entrypoints[]` for `index.ts(x)` and `client.ts(x)`; default warning: `> 25` total exports, or any `unused` or `testOnly`)
+   - `siblingFanOut`: `count`, `totalSiblings`, `ratio`, `percent`, `modules` (default warning: `> 50%` when `totalSiblings >= 6`, i.e., 7+ top-level modules)
 
-   `raw-stack health` aggregates at the top-level `src/modules/<mod>/` directory. Whenever a module already has submodules (`src/modules/<mod>/<submod>/index.ts(x)`), also count per-submodule prod files and LOC directly, and check `.dependency-cruiser.cjs` to see whether `deepSubmodules` and `clientBoundary` are wired up where needed.
+   `raw-stack health` evaluates top-level modules (`src/modules/<mod>/`) and 1-level submodules (`src/modules/<mod>/<submod>/`) independently for `prodFiles`, `prodLoc`, and entrypoint exports (`index.ts(x)` and `client.ts(x)`), while evaluating `siblingFanOut` at the top-level module across all its files (including submodules). 1-level submodule encapsulation and zero-config `client-no-node` / `client-no-server` boundaries are built into `raw-stack/dependency-cruiser`; also check `.dependency-cruiser.cjs` to see whether project-specific `clientBoundary` or `deepSubmodules` rules from `raw-stack/dependency-cruiser-rules` are wired up where needed.
 
 2. **Fast-loop unit test coverage ratios.** For each module under `src/modules/`, compare `*.test.ts(x)` LOC against `prodLoc`. Flag fast-loop coverage blind spots — especially UI, route, or web modules with large `prodLoc` and minimal or zero unit tests, since the Stop hook (`raw-stack verify`) runs `--project unit` only and leaves untested modules with no behavioral feedback until `pnpm verify` or CI.
 
