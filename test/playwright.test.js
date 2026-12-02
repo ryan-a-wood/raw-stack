@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { parsePlaywrightShard, rawStackPlaywright } from "../config/playwright.js";
-import { playwrightConfigProblems } from "../lib/browser-tests.js";
+import { browserTestProblems, playwrightConfigProblems } from "../lib/browser-tests.js";
 
 /**
  * @param {Record<string, string | undefined>} vars
@@ -246,5 +246,247 @@ export default defineConfig({
         );
       });
     }
+  });
+});
+
+describe("playwrightConfigProblems AST guards", () => {
+  test("rejects { ci: false }, emptied projects, and non-.ts config files while allowing valid extensions", () => {
+    const ciFalse = mkdtempSync(join(tmpdir(), "raw-stack-pw-cifalse-"));
+    try {
+      writeFileSync(
+        join(ciFalse, "playwright.config.ts"),
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+export default defineConfig({
+  ...rawStackPlaywright({ ci: false }),
+});
+`,
+      );
+      const problems = playwrightConfigProblems(ciFalse);
+      assert.ok(
+        problems.some((p) => p.includes("passes { ci: false } to rawStackPlaywright()")),
+        `expected ci: false error, got: ${JSON.stringify(problems)}`,
+      );
+    } finally {
+      rmSync(ciFalse, { recursive: true, force: true });
+    }
+
+    const emptyProjects = mkdtempSync(join(tmpdir(), "raw-stack-pw-projects-"));
+    try {
+      writeFileSync(
+        join(emptyProjects, "playwright.config.ts"),
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+export default defineConfig({
+  ...rawStackPlaywright(),
+  projects: [],
+});
+`,
+      );
+      const problems = playwrightConfigProblems(emptyProjects);
+      assert.ok(
+        problems.some((p) => p.includes('empties "projects"')),
+        `expected empty projects error, got: ${JSON.stringify(problems)}`,
+      );
+    } finally {
+      rmSync(emptyProjects, { recursive: true, force: true });
+    }
+
+    const nonTs = mkdtempSync(join(tmpdir(), "raw-stack-pw-js-"));
+    try {
+      writeFileSync(join(nonTs, "playwright.config.js"), "export default {};\n");
+      const problems = playwrightConfigProblems(nonTs);
+      assert.ok(
+        problems.some((p) => p.includes("playwright.config.js: name the Playwright config playwright.config.ts")),
+        `expected non-.ts config error, got: ${JSON.stringify(problems)}`,
+      );
+    } finally {
+      rmSync(nonTs, { recursive: true, force: true });
+    }
+
+    const valid = mkdtempSync(join(tmpdir(), "raw-stack-pw-valid-"));
+    try {
+      writeFileSync(
+        join(valid, "playwright.config.ts"),
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+const base = rawStackPlaywright({ baseURL: "http://localhost:5173" });
+export default defineConfig({
+  ...base,
+  projects: [
+    { name: "setup" },
+    ...(base.projects ?? []),
+  ],
+});
+`,
+      );
+      assert.deepEqual(playwrightConfigProblems(valid), []);
+    } finally {
+      rmSync(valid, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects shorthand { ci }/{ projects } and TS type assertions around ci: false or projects: []", () => {
+    const shorthandCases = [
+      [
+        "shorthand-ci-false",
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+const ci = false;
+export default defineConfig({ ...rawStackPlaywright({ ci }) });
+`,
+        /passes \{ ci: false \} to rawStackPlaywright\(\)/,
+      ],
+      [
+        "shorthand-empty-projects",
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+const projects = [];
+export default defineConfig({ ...rawStackPlaywright(), projects });
+`,
+        /empties "projects"/,
+      ],
+      [
+        "ts-cast-ci-false",
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+export default defineConfig({ ...rawStackPlaywright({ ci: false as boolean }) });
+`,
+        /passes \{ ci: false \} to rawStackPlaywright\(\)/,
+      ],
+      [
+        "ts-as-const-projects",
+        `import { defineConfig } from "@playwright/test";
+import { rawStackPlaywright } from "raw-stack/playwright";
+export default defineConfig({ ...rawStackPlaywright(), projects: [] as const });
+`,
+        /empties "projects"/,
+      ],
+    ];
+
+    for (const [label, content, expected] of shorthandCases) {
+      const dir = mkdtempSync(join(tmpdir(), "raw-stack-pw-adv-"));
+      try {
+        writeFileSync(join(dir, "playwright.config.ts"), /** @type {string} */ (content));
+        const problems = playwrightConfigProblems(dir);
+        assert.ok(
+          problems.some((p) => /** @type {RegExp} */ (expected).test(p)),
+          `expected ${String(expected)} for ${String(label)}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe("browserTestProblems SWC AST guards", () => {
+  test("catches multiline calls, computed member access, and violations in e2e/ helpers and fixture-importing files", () => {
+    const multiline = browserTestProblems(
+      "e2e/app.spec.ts",
+      `import { test, expect } from "@playwright/test";
+test("multiline", async ({ page }) => {
+  await page.locator(
+    ".foo"
+  ).click();
+  await page.waitForTimeout(
+    250
+  );
+  await page.waitForSelector(
+    "#ready"
+  );
+  await expect(page.getByRole("main")).toBeVisible();
+});
+`,
+    );
+    assert.equal(multiline.length, 3, `expected 3 multiline problems, got: ${JSON.stringify(multiline)}`);
+    assert.match(multiline[0] ?? "", /CSS or XPath selector/);
+    assert.match(multiline[1] ?? "", /waitForTimeout/);
+    assert.match(multiline[2] ?? "", /waitForSelector/);
+
+    const computed = browserTestProblems(
+      "e2e/computed.spec.ts",
+      `import { test } from "@playwright/test";
+test("computed", async ({ page }) => {
+  await page["locator"](".btn").click();
+  await page[\`waitForSelector\`]("#done");
+  await page["$"](".item");
+  await page?.["waitForTimeout"]?.(10);
+});
+`,
+    );
+    assert.equal(computed.length, 4, `expected 4 computed member problems, got: ${JSON.stringify(computed)}`);
+
+    const helperInE2e = browserTestProblems(
+      "e2e/helpers.ts",
+      `import type { Page } from "@playwright/test";
+export async function clickSave(page: Page) {
+  await page.locator(".save-btn").click();
+}
+`,
+    );
+    assert.equal(helperInE2e.length, 1);
+    assert.match(helperInE2e[0] ?? "", /e2e\/helpers\.ts:3:.*CSS or XPath selector/);
+
+    const fixtureImport = browserTestProblems(
+      "src/page-helper.ts",
+      `import { test } from "./fixtures.ts";
+export const run = () => {
+  test("custom", async ({ page }) => {
+    await page.waitForTimeout(50);
+  });
+};
+`,
+    );
+    assert.equal(fixtureImport.length, 1);
+    assert.match(fixtureImport[0] ?? "", /src\/page-helper\.ts:4:.*waitForTimeout/);
+
+    const concatAndVarSelector = browserTestProblems(
+      "e2e/concat.spec.ts",
+      `import { test } from "@playwright/test";
+test("concat and variable selector", async ({ page }) => {
+  const sel = ".btn";
+  await page.locator("." + "foo").click();
+  await page.$(sel);
+  await page.$$eval(sel, (els) => els.length);
+});
+`,
+    );
+    assert.equal(concatAndVarSelector.length, 3, JSON.stringify(concatAndVarSelector));
+    assert.ok(concatAndVarSelector.every((p) => p.includes("CSS or XPath selector")));
+  });
+
+  test("ignores comments, plain strings, non-Playwright src/ code, and valid user-facing locators", () => {
+    const cleanSpec = browserTestProblems(
+      "e2e/clean.spec.ts",
+      `import { expect, test } from "@playwright/test";
+// page.locator(".foo") and page.waitForTimeout(100) in a line comment
+/*
+  page["locator"]("#bar")
+  page.waitForSelector(".baz")
+  xpath=//div
+*/
+test("user-facing locators", async ({ page }) => {
+  const hint = "Do not call page.locator('.foo') or waitForTimeout(100) or css=.bar";
+  console.log(hint);
+  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByLabel("Email").fill("a@example.com");
+  await page.getByText("Saved").waitFor();
+  await expect(page.getByTestId("status-badge")).toBeVisible();
+});
+`,
+    );
+    assert.deepEqual(cleanSpec, []);
+
+    const prodCode = browserTestProblems(
+      "src/modules/geo/index.ts",
+      `export const client = {
+  locator: (s: string) => s,
+  waitForSelector: (s: string) => s,
+};
+export const run = () => [client.locator(".ok"), client.waitForSelector("#ok")];
+`,
+    );
+    assert.deepEqual(prodCode, []);
   });
 });

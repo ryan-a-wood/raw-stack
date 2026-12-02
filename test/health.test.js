@@ -523,6 +523,77 @@ describe("raw-stack health analysis", () => {
       },
     );
   });
+
+  test("flags non-entrypoint production files outside src/modules/ while allowing entrypoints, src/testing/, tests, and .d.ts", async () => {
+    await withFixture(
+      {
+        "src/main.ts": 'import { greet } from "./modules/app/index.ts";\nimport { foo } from "./utils/foo.ts";\nconsole.log(greet(), foo());\n',
+        "src/modules/app/index.ts": "export const greet = () => 1;\n",
+        "src/utils/foo.ts": "export const foo = () => 2;\n",
+        "src/helpers.ts": "export const helper = () => 3;\n",
+        "src/modules/stray.ts": "export const stray = () => 4;\n",
+        "src/ui/button.tsx": "export const Button = () => <button />;\n",
+      },
+      async (root) => {
+        const report = analyzeHealth(root);
+        assert.equal(report.ok, false);
+        const stray = report.warnings.filter((w) => w.kind === "stray-prod-file");
+        assert.deepEqual(
+          stray.map((w) => w.module).sort(),
+          ["src/helpers.ts", "src/modules/stray.ts", "src/ui/button.tsx", "src/utils/foo.ts"],
+        );
+        for (const w of stray) {
+          assert.match(w.message, /non-entrypoint production file outside src\/modules\//);
+        }
+
+        const strictCli = await runHealthCli(root, ["--strict"]);
+        assert.equal(strictCli.code, 1);
+        assert.match(strictCli.stdout, /\[stray-prod-file\] src\/utils\/foo\.ts/);
+        assert.match(strictCli.stdout, /\[stray-prod-file\] src\/helpers\.ts/);
+      },
+    );
+
+    // Also catches stray production files when src/modules/ does not exist
+    await withFixture(
+      {
+        "src/main.ts": "export const x = 1;\n",
+        "src/stray.ts": "export const y = 2;\n",
+      },
+      async (root) => {
+        const report = analyzeHealth(root);
+        assert.equal(report.ok, false);
+        assert.equal(report.modules.length, 0);
+        assert.deepEqual(
+          report.warnings.map((w) => ({ module: w.module, kind: w.kind })),
+          [{ module: "src/stray.ts", kind: "stray-prod-file" }],
+        );
+        assert.match(formatHealthReport(report), /Warnings \(1\):[\s\S]*\[stray-prod-file\] src\/stray\.ts/);
+        const strictCli = await runHealthCli(root, ["--strict"]);
+        assert.equal(strictCli.code, 1);
+      },
+    );
+
+    // Allowed files outside src/modules/ pass without false positives
+    await withFixture(
+      {
+        "src/main.ts": 'import { greet } from "./modules/app/index.ts";\nconsole.log(greet());\n',
+        "src/main.tsx": "export const root = <div />;\n",
+        "src/browser.ts": "export const boot = () => 1;\n",
+        "src/browser.tsx": "export const app = <span />;\n",
+        "src/modules/app/index.ts": "export const greet = () => 1;\n",
+        "src/testing/fixtures.ts": "export const makeUser = () => ({ id: 1 });\n",
+        "src/app.test.ts": 'import { greet } from "./modules/app/index.ts";\nconsole.log(greet());\n',
+        "src/app.test.tsx": "export const viewTest = <div />;\n",
+        "src/env.d.ts": "export type Env = { MODE: string };\n",
+        "src/types/global.d.ts": "export type GlobalId = string;\n",
+      },
+      (root) => {
+        const report = analyzeHealth(root);
+        assert.equal(report.ok, true, JSON.stringify(report.warnings));
+        assert.deepEqual(report.warnings, []);
+      },
+    );
+  });
 });
 
 describe("raw-stack health CLI", () => {

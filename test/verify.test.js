@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { guard } from "../lib/guard.js";
+import { testConfigProblems } from "../lib/test-config.js";
 import { browserTestsOffForThisRun, verifyBrowser, verifyChanged, verifyChecks, verifyFull } from "../lib/verify.js";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -615,6 +617,521 @@ describe("guard enforcement via CLI: workflow tampering, test skips, and oxfmt-i
       assert.equal(res.status, 0, res.stderr || res.stdout);
     } finally {
       project.cleanup();
+    }
+  });
+});
+
+describe("vite.config.ts resolved lint, fmt, staged, and non-.ts config guards", () => {
+  test("rejects weakened/removed lint plugins, categories, typeAware/typeCheck, shared rules, overrides, and ignorePatterns", async () => {
+    const cases = [
+      [
+        "removed-plugin",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, plugins: ["typescript"] } };\n',
+        /removes required lint plugin/,
+      ],
+      [
+        "changed-category",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, categories: { ...base.lint.categories, correctness: "warn" } } };\n',
+        /changes lint category "correctness"/,
+      ],
+      [
+        "disabled-typeAware",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, options: { ...base.lint.options, typeAware: false } } };\n',
+        /disables lint "options\.typeAware"/,
+      ],
+      [
+        "disabled-typeCheck",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, options: { ...base.lint.options, typeCheck: false } } };\n',
+        /disables lint "options\.typeCheck"/,
+      ],
+      [
+        "weakened-rule",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, rules: { ...base.lint.rules, "typescript/no-explicit-any": "off" } } };\n',
+        /weakens or removes shared lint rule "typescript\/no-explicit-any"/,
+      ],
+      [
+        "weakened-in-override",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, overrides: [...(base.lint.overrides ?? []), { files: ["src/**"], rules: { "eslint/max-lines": "warn" } }] } };\n',
+        /weakens shared lint rule "eslint\/max-lines" in lint\.overrides/,
+      ],
+      [
+        "override-touches-plugins",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, overrides: [...(base.lint.overrides ?? []), { files: ["src/**"], plugins: ["oxc"] }] } };\n',
+        /weakens lint plugins, categories, or options in lint\.overrides/,
+      ],
+      [
+        "override-touches-categories",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, overrides: [...(base.lint.overrides ?? []), { files: ["src/**"], categories: { correctness: "off" } }] } };\n',
+        /weakens lint plugins, categories, or options in lint\.overrides/,
+      ],
+      [
+        "override-touches-options",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, overrides: [...(base.lint.overrides ?? []), { files: ["src/**"], options: { typeCheck: false } }] } };\n',
+        /weakens lint plugins, categories, or options in lint\.overrides/,
+      ],
+      [
+        "lint-ignore-hiding-src",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, ignorePatterns: ["dist/**", "src/**"] } };\n',
+        /lint "ignorePatterns" \(src\/\*\*\) hides src\/ or e2e\//,
+      ],
+      [
+        "lint-ignore-real-module",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, ignorePatterns: ["dist/**", "src/modules/greeting/**"] } };\n',
+        /lint "ignorePatterns" \(src\/modules\/greeting\/\*\*\) hides src\/ or e2e\//,
+      ],
+    ];
+
+    for (const [label, content, expected] of cases) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, {
+          "src/modules/greeting/index.ts": 'export const greet = () => "hi";\n',
+          "vite.config.ts": /** @type {string} */ (content),
+        });
+        const problems = await testConfigProblems(project.root);
+        assert.ok(
+          problems.some((p) => /** @type {RegExp} */ (expected).test(p)),
+          `expected ${String(expected)} for ${String(label)}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        project.cleanup();
+      }
+    }
+  });
+
+  test("rejects weakened/removed fmt and staged settings, and rejects non-.ts root vite configs", async () => {
+    const cases = [
+      [
+        "missing-fmt",
+        'import { rawStack } from "raw-stack/vite";\nconst { fmt: _fmt, ...rest } = rawStack();\nexport default { ...rest };\n',
+        /removes or disables "fmt"/,
+      ],
+      [
+        "fmt-ignore-hiding-e2e",
+        'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, fmt: { ...base.fmt, ignorePatterns: ["e2e/**"] } };\n',
+        /fmt "ignorePatterns" \(e2e\/\*\*\) hides src\/ or e2e\//,
+      ],
+      [
+        "missing-staged",
+        'import { rawStack } from "raw-stack/vite";\nconst { staged: _staged, ...rest } = rawStack();\nexport default { ...rest };\n',
+        /removes or disables "staged"/,
+      ],
+      [
+        "staged-missing-guard",
+        'import { rawStack } from "raw-stack/vite";\nexport default { ...rawStack(), staged: { "*": ["vp check --fix"] } };\n',
+        /removes "raw-stack guard" from staged "\*" hooks/,
+      ],
+      [
+        "staged-missing-vp-check",
+        'import { rawStack } from "raw-stack/vite";\nexport default { ...rawStack(), staged: { "*": ["raw-stack guard"] } };\n',
+        /removes "vp check --fix" from staged "\*" hooks/,
+      ],
+    ];
+
+    for (const [label, content, expected] of cases) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, { "vite.config.ts": /** @type {string} */ (content) });
+        const problems = await testConfigProblems(project.root);
+        assert.ok(
+          problems.some((p) => /** @type {RegExp} */ (expected).test(p)),
+          `expected ${String(expected)} for ${String(label)}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        project.cleanup();
+      }
+    }
+
+    for (const badFile of ["vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.mts", "vite.config.cts"]) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, { [badFile]: "export default {};\n" });
+        const problems = await testConfigProblems(project.root);
+        assert.ok(
+          problems.some((p) => p.includes(`${badFile}: name the Vite config vite.config.ts`)),
+          `expected non-.ts error for ${badFile}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        project.cleanup();
+      }
+    }
+  });
+
+  test("allows valid vite.config.ts extensions adding extra lint plugins, extra rules, custom overrides, and safe ignorePatterns", async () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        "vite.config.ts": `import { rawStack } from "raw-stack/vite";
+const base = rawStack();
+export default {
+  ...base,
+  lint: {
+    ...base.lint,
+    plugins: [...(base.lint.plugins ?? []), "react"],
+    ignorePatterns: [...(base.lint.ignorePatterns ?? []), "generated/**"],
+    rules: {
+      ...base.lint.rules,
+      "unicorn/no-null": "error",
+    },
+    overrides: [
+      ...(base.lint.overrides ?? []),
+      { files: ["scripts/**"], rules: { "unicorn/no-null": "off" } },
+    ],
+  },
+  test: {
+    ...base.test,
+    testTimeout: 10000,
+  },
+};
+`,
+      });
+      assert.deepEqual(guard(project.root, []), []);
+      assert.deepEqual(await testConfigProblems(project.root), []);
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
+describe(".dependency-cruiser.cjs and tsconfig.json guards", () => {
+  test("rejects .dependency-cruiser.cjs weakening shared rules, mutating base config, hiding src/, changing parser, or failing to load", () => {
+    const cases = [
+      [
+        "redefine-shared-rule",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), forbidden: [{ name: "e2e-no-src", severity: "ignore", from: {}, to: {} }] };\n',
+        /redefines the shared rule "e2e-no-src"/,
+      ],
+      [
+        "mutate-base-config",
+        'const base = require(require.resolve("raw-stack/dependency-cruiser"));\nbase.forbidden.pop();\nmodule.exports = { extends: require.resolve("raw-stack/dependency-cruiser") };\n',
+        /mutates the shared raw-stack dependency-cruiser config/,
+      ],
+      [
+        "exclude-src",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { exclude: { path: ["^src/"] } } };\n',
+        /options\.exclude hides src\/ or e2e\/ modules/,
+      ],
+      [
+        "doNotFollow-src",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { doNotFollow: { path: ["^src/modules/"] } } };\n',
+        /options\.doNotFollow hides src\/ or e2e\/ modules/,
+      ],
+      [
+        "wrong-parser",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { parser: "tsc" } };\n',
+        /options\.parser must remain "swc"/,
+      ],
+      [
+        "load-error",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), broken: (() => { throw new Error("boom"); })() };\n',
+        /\.dependency-cruiser\.cjs couldn't be loaded: boom/,
+      ],
+      [
+        "extends-array-bypass",
+        'module.exports = { extends: ["./relax.cjs", require.resolve("raw-stack/dependency-cruiser")] };\n',
+        /must extend "raw-stack\/dependency-cruiser"/,
+      ],
+      [
+        "options-includeOnly",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { includeOnly: "^src/main\\\\.ts$" } };\n',
+        /options\.includeOnly narrows which modules dependency-cruiser checks/,
+      ],
+      [
+        "options-focus",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { focus: "^src/main\\\\.ts$" } };\n',
+        /options\.focus narrows which modules dependency-cruiser checks/,
+      ],
+      [
+        "options-reaches",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { reaches: "^src/main\\\\.ts$" } };\n',
+        /options\.reaches narrows which modules dependency-cruiser checks/,
+      ],
+      [
+        "exclude-regexp",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { exclude: /^src\\// } };\n',
+        /options\.exclude hides src\/ or e2e\/ modules/,
+      ],
+      [
+        "exclude-regexp-path",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { exclude: { path: /^src\\// } } };\n',
+        /options\.exclude hides src\/ or e2e\/ modules/,
+      ],
+      [
+        "exclude-non-path-key",
+        'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { exclude: { pathNot: "^dist/" } } };\n',
+        /options\.exclude has an invalid pattern/,
+      ],
+    ];
+
+    for (const [label, content, expected] of cases) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, { ".dependency-cruiser.cjs": /** @type {string} */ (content) });
+        const problems = guard(project.root, []);
+        assert.ok(
+          problems.some((p) => /** @type {RegExp} */ (expected).test(p)),
+          `expected ${String(expected)} for ${String(label)}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        project.cleanup();
+      }
+    }
+  });
+
+  test("accepts valid .dependency-cruiser.cjs with custom clientBoundary rules and standard exclusions", () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        ".dependency-cruiser.cjs": `const { clientBoundary } = require("raw-stack/dependency-cruiser-rules");
+module.exports = {
+  extends: require.resolve("raw-stack/dependency-cruiser"),
+  forbidden: [...clientBoundary({ serverModules: ["secrets"] })],
+  options: {
+    exclude: { path: ["^dist/", "^coverage/"] },
+    doNotFollow: { path: ["node_modules"] },
+    parser: "swc",
+  },
+};
+`,
+      });
+      assert.deepEqual(guard(project.root, []), []);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  test("rejects tsconfig.json with empty include, include omitting src, exclude hiding src/, or malformed JSON while accepting valid configs", () => {
+    const badCases = [
+      ["empty-include", JSON.stringify({ extends: "raw-stack/tsconfig.json", include: [] }), /"include" must cover "src"/],
+      ["include-without-src", JSON.stringify({ extends: "raw-stack/tsconfig.json", include: ["e2e"] }), /"include" must cover "src"/],
+      ["empty-files-without-include", JSON.stringify({ extends: "raw-stack/tsconfig.json", files: [] }), /"files" \(without "include"\) must cover all src\/ files/],
+      ["narrow-files-without-include", JSON.stringify({ extends: "raw-stack/tsconfig.json", files: ["src/other.ts"] }), /"files" \(without "include"\) must cover all src\/ files/],
+      ["exclude-src", JSON.stringify({ extends: "raw-stack/tsconfig.json", exclude: ["src"] }), /"exclude" hides src\//],
+      ["exclude-src-glob", JSON.stringify({ extends: "raw-stack/tsconfig.json", exclude: ["src/**"] }), /"exclude" hides src\//],
+      ["malformed-json", '{ "extends": "raw-stack/tsconfig.json", ', /tsconfig\.json is invalid JSON/],
+    ];
+
+    for (const [label, content, expected] of badCases) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, { "tsconfig.json": /** @type {string} */ (content) });
+        const problems = guard(project.root, []);
+        assert.ok(
+          problems.some((p) => /** @type {RegExp} */ (expected).test(p)),
+          `expected ${String(expected)} for ${String(label)}, got: ${JSON.stringify(problems)}`,
+        );
+      } finally {
+        project.cleanup();
+      }
+    }
+
+    const good = createFakeProject();
+    try {
+      writeFiles(good.root, {
+        "tsconfig.json": JSON.stringify({
+          extends: "raw-stack/tsconfig.json",
+          include: ["src", "e2e"],
+          exclude: ["dist", "node_modules"],
+        }),
+      });
+      assert.deepEqual(guard(good.root, []), []);
+    } finally {
+      good.cleanup();
+    }
+  });
+});
+
+describe("SWC AST retry, skip, fast-check, and double-cast guards", () => {
+  test("catches multiline calls, computed property keys, test helpers/fixtures, and double type-casts in production files", () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        "src/multiline.test.ts": `import { fc, test } from "vite-plus/test";
+test
+  .skip("multiline skip", () => {});
+test("multiline retry", {
+  retry: 2,
+}, () => {});
+fc.assert(fc.property(fc.integer(), () => true), {
+  numRuns: 5,
+});
+`,
+        "src/computed.test.ts": `import { test } from "vite-plus/test";
+test["skip"]("computed skip", () => {});
+test["skip"]["each"]([1])("computed each skip", () => {});
+test.skip.concurrent("multi-hop concurrent skip", () => {});
+test.skip.concurrent.each([1])("multi-hop each skip", () => {});
+const retry = 2;
+test("computed retry", { ["retry"]: 3 }, ({ task }) => {
+  task["retry"] = 2;
+});
+test("shorthand retry", { retry }, () => {});
+`,
+        "src/prop.property.test.ts": `import * as fc from "fast-check";
+const numRuns = 1;
+const seed = 42;
+fc.assert(fc.property(fc.string(), () => true), { [\`numRuns\`]: 10 });
+fc.assert(fc.property(fc.string(), () => true), { numRuns, seed });
+`,
+        "src/modules/app/fixtures.ts": `export const helperOpts = { ["retry"]: 1 };\nexport const test = (name: string) => name;\n`,
+        "e2e/helpers.ts": `export const retryCfg = { retries: 2 };\nexport const skipIt = (t: any) => t.skip("x");\n`,
+        "src/modules/app/helper.ts": `import { test } from "./fixtures.ts";\ntest.fixme("via fixture import", () => {});\n`,
+        "src/modules/app/double-cast.ts": `export const bad1 = (x: string) => x as unknown as number;\nexport const bad2 = (x: string) => <number><unknown>x;\nexport const bad3 = (x: string) => (x as any) as number;\n`,
+      });
+
+      const problems = guard(project.root, [
+        "src/multiline.test.ts",
+        "src/computed.test.ts",
+        "src/prop.property.test.ts",
+        "src/modules/app/fixtures.ts",
+        "e2e/helpers.ts",
+        "src/modules/app/helper.ts",
+        "src/modules/app/double-cast.ts",
+      ]);
+
+      assert.ok(problems.some((p) => p.includes("src/multiline.test.ts:2: test skip (.skip)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('src/multiline.test.ts:5: test sets "retry"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/multiline.test.ts:8: fast-check settings (numRuns)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/computed.test.ts:2: test skip (.skip)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/computed.test.ts:3: test skip (.skip.each)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/computed.test.ts:4: test skip (.skip)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/computed.test.ts:5: test skip (.skip)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('src/computed.test.ts:7: test sets "retry"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('src/computed.test.ts:8: test sets "retry"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('src/computed.test.ts:10: test sets "retry"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/prop.property.test.ts:4: fast-check settings (numRuns)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/prop.property.test.ts:5: fast-check settings (numRuns)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/prop.property.test.ts:5: fast-check settings (seed)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('src/modules/app/fixtures.ts:1: test sets "retry"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes('e2e/helpers.ts:1: test sets "retries"')), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("e2e/helpers.ts:2: test skip (.skip)")), JSON.stringify(problems));
+      assert.ok(problems.some((p) => p.includes("src/modules/app/helper.ts:2: test skip (.fixme)")), JSON.stringify(problems));
+      assert.equal(
+        problems.filter((p) => p.startsWith("src/modules/app/double-cast.ts:") && p.includes("double type-cast")).length,
+        3,
+        JSON.stringify(problems),
+      );
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  test("does not false-positive on comments, string literals, single casts, test-file casts, or non-fast-check path/seed", () => {
+    const project = createFakeProject();
+    try {
+      writeFiles(project.root, {
+        "src/modules/app/index.ts": `// x as unknown as number; test.skip("a", () => {}); { retry: 2, numRuns: 1 }
+/*
+  configureGlobal({ numRuns: 1 })
+  (a as any) as string
+*/
+export const docs = 'test.skip("a") retry: 2 numRuns: 1 as unknown as Foo';
+export const seed = { seed: 1, path: "/api/health" };
+export const singleCast = (x: string | number) => x as string;
+`,
+        "src/app.test.ts": `import { expect, test } from "vite-plus/test";
+// test.skip("commented out", () => {})
+test("allows double cast and string mentions in tests", () => {
+  const val = ("x" as unknown) as number;
+  const msg = "retry: 2 numRuns: 10 configureGlobal()";
+  expect(typeof val).toBe("number");
+  expect(msg.length).toBeGreaterThan(0);
+});
+`,
+        "e2e/cookie.spec.ts": `import { expect, test } from "@playwright/test";
+test("cookie path does not trigger fast-check guard", async ({ context }) => {
+  await context.addCookies([{ name: "a", value: "b", domain: "localhost", path: "/" }]);
+  expect(true).toBe(true);
+});
+`,
+      });
+
+      const problems = guard(project.root, [
+        "src/modules/app/index.ts",
+        "src/app.test.ts",
+        "e2e/cookie.spec.ts",
+      ]);
+      assert.deepEqual(problems, []);
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
+describe("scratch-copy raw-stack verify failure proofs for ticket #37 guardrails", () => {
+  test("raw-stack verify fails on non-.ts vite config, weakened lint rule, depcruise hiding src, tsconfig excluding src, double cast, stray prod file, and e2e importing src", () => {
+    const violations = [
+      [
+        "non-ts-vite-config",
+        { "vite.config.js": "export default {};\n" },
+        /FAIL {2}guard/,
+        /vite\.config\.js: name the Vite config vite\.config\.ts/,
+      ],
+      [
+        "weakened-lint-rule",
+        {
+          "vite.config.ts":
+            'import { rawStack } from "raw-stack/vite";\nconst base = rawStack();\nexport default { ...base, lint: { ...base.lint, rules: { ...base.lint.rules, "typescript/no-explicit-any": "warn" } } };\n',
+        },
+        /FAIL {2}guard/,
+        /weakens or removes shared lint rule "typescript\/no-explicit-any"/,
+      ],
+      [
+        "depcruise-exclude-src",
+        {
+          ".dependency-cruiser.cjs":
+            'module.exports = { extends: require.resolve("raw-stack/dependency-cruiser"), options: { exclude: { path: ["^src/"] } } };\n',
+        },
+        /FAIL {2}guard/,
+        /options\.exclude hides src\/ or e2e\/ modules/,
+      ],
+      [
+        "tsconfig-exclude-src",
+        { "tsconfig.json": JSON.stringify({ extends: "raw-stack/tsconfig.json", exclude: ["src/**"] }) },
+        /FAIL {2}guard/,
+        /tsconfig\.json "exclude" hides src\//,
+      ],
+      [
+        "double-cast-in-prod",
+        {
+          "src/main.ts": 'import { castIt } from "./modules/app/index.ts";\nconsole.log(castIt("a"));\n',
+          "src/modules/app/index.ts": "export const castIt = (x: string) => x as unknown as number;\n",
+        },
+        /FAIL {2}guard/,
+        /double type-cast bypasses the type checker/,
+      ],
+      [
+        "stray-prod-file",
+        {
+          "src/main.ts": 'import { helper } from "./helpers.ts";\nconsole.log(helper());\n',
+          "src/helpers.ts": "export const helper = () => 1;\n",
+        },
+        /FAIL {2}health/,
+        /\[stray-prod-file\] src\/helpers\.ts/,
+      ],
+      [
+        "e2e-imports-src",
+        {
+          "src/main.ts": 'import { greet } from "./modules/greeting/index.ts";\nconsole.log(greet());\n',
+          "src/modules/greeting/index.ts": 'export const greet = () => "hi";\n',
+          "e2e/leak.test.ts": 'import { greet } from "../src/modules/greeting/index.ts";\nconsole.log(greet());\n',
+        },
+        /FAIL {2}dependency-cruiser/,
+        /e2e-no-src: e2e\/leak\.test\.ts -> src\/modules\/greeting\/index\.ts/,
+      ],
+    ];
+
+    for (const [label, files, failLine, detailLine] of violations) {
+      const project = createFakeProject();
+      try {
+        writeFiles(project.root, /** @type {Record<string, string>} */ (files));
+        const res = runCli(project.root, ["verify"]);
+        assert.equal(res.status, 1, `expected verify failure for ${String(label)}, got stdout:\n${res.stdout}`);
+        assert.match(res.stdout, /** @type {RegExp} */ (failLine), `unexpected stdout for ${String(label)}:\n${res.stdout}`);
+        assert.match(res.stdout, /** @type {RegExp} */ (detailLine), `unexpected stdout for ${String(label)}:\n${res.stdout}`);
+      } finally {
+        project.cleanup();
+      }
     }
   });
 });
